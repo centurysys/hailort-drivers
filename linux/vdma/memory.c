@@ -156,6 +156,7 @@ struct hailo_vdma_buffer *hailo_vdma_buffer_map(struct device *dev,
     struct sg_table sgt = {0};
     struct vm_area_struct *vma = NULL;
     bool is_mmio = false;
+    bool should_map_mmio = false;
     struct hailo_dmabuf_info dmabuf_info = {0};
     uintptr_t dmabuf_from_pointer_addr = 0;
 
@@ -167,9 +168,11 @@ struct hailo_vdma_buffer *hailo_vdma_buffer_map(struct device *dev,
     }
 
     if (HAILO_DMA_DMABUF_BUFFER != buffer_type) {
+        mmap_read_lock(current->mm);
         vma = find_vma(current->mm, addr_or_fd);
         if (IS_ENABLED(HAILO_SUPPORT_MMIO_DMA_MAPPING)) {
             if (NULL == vma) {
+                mmap_read_unlock(current->mm);
                 dev_err(dev, "no vma for virt_addr/size = 0x%08lx/0x%08zx\n", addr_or_fd, size);
                 ret = -EFAULT;
                 goto cleanup;
@@ -180,19 +183,27 @@ struct hailo_vdma_buffer *hailo_vdma_buffer_map(struct device *dev,
             dev_dbg(dev, "Given vma is backed by dmabuf - creating fd and mapping as dmabuf\n");
             buffer_type = HAILO_DMA_DMABUF_BUFFER;
             ret = create_fd_from_vma(dev, vma);
+            mmap_read_unlock(current->mm);
             if (ret < 0) {
                 dev_err(dev, "Failed creating fd from vma in given dmabuf\n");
                 goto cleanup;
             }
+
             // Save original dmabuf user address in dmabuf_from_pointer_addr and override addr_or_fd with fd
             dmabuf_from_pointer_addr = addr_or_fd;
             addr_or_fd = ret;
+        } else {
+            if (IS_ENABLED(HAILO_SUPPORT_MMIO_DMA_MAPPING) &&
+                (MMIO_AND_NO_PAGES_VMA_MASK == (vma->vm_flags & MMIO_AND_NO_PAGES_VMA_MASK))) {
+                should_map_mmio = true;
+            }
+            mmap_read_unlock(current->mm);
         }
     }
 
     // TODO: is MMIO DMA MAPPINGS STILL needed after dmabuf
     if (IS_ENABLED(HAILO_SUPPORT_MMIO_DMA_MAPPING) && (HAILO_DMA_DMABUF_BUFFER != buffer_type) &&
-        (MMIO_AND_NO_PAGES_VMA_MASK == (vma->vm_flags & MMIO_AND_NO_PAGES_VMA_MASK))) {
+        should_map_mmio) {
         // user_address represents memory mapped I/O and isn't backed by 'struct page' (only by pure pfn)
         if (NULL != low_mem_driver_allocated_buffer) {
             // low_mem_driver_allocated_buffer are backed by regular 'struct page' addresses, just in low memory
@@ -201,7 +212,16 @@ struct hailo_vdma_buffer *hailo_vdma_buffer_map(struct device *dev,
             goto free_buffer_struct;
         }
 
+        mmap_read_lock(current->mm);
+        vma = find_vma(current->mm, addr_or_fd);
+        if (!vma) {
+            mmap_read_unlock(current->mm);
+            dev_err(dev, "no vma for mmio virt_addr/size = 0x%08lx/0x%08zx\n", addr_or_fd, size);
+            ret = -EFAULT;
+            goto free_buffer_struct;
+        }
         ret = map_mmio_address(addr_or_fd, size, vma, &sgt);
+        mmap_read_unlock(current->mm);
         if (ret < 0) {
             dev_err(dev, "failed to map mmio address %d\n", ret);
             goto free_buffer_struct;
